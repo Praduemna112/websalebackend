@@ -1,5 +1,7 @@
 import logging
 import smtplib
+from html import escape
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
@@ -573,3 +575,29 @@ def send_order_status_notification(order, previous_status=None, force=False):
         return "failed"
 
     return "sent"
+
+
+def send_password_reset_email(user, uid, token):
+    """Send the reset link. Failures are only logged, so the caller's answer stays the same."""
+    link = f"{settings.FRONTEND_URL}/reset-password?{urlencode({'uid': uid, 'token': token})}"
+    minutes = settings.PASSWORD_RESET_TIMEOUT // 60
+    text = (
+        f"Hello {user.username},\n\n"
+        "Open this link to choose a new WebSale password:\n\n"
+        f"{link}\n\n"
+        f"The link works once and expires in {minutes} minutes.\n"
+        "If you did not ask for this, ignore this email. Your password has not changed.\n"
+    )
+    html = f"""
+    <div style="max-width: 520px; margin: 0 auto; padding: 28px; font-family: Arial, sans-serif; color: #173c2c;">
+      <h1 style="font-size: 22px;">Reset your password</h1>
+      <p>Hello {escape(user.username)},</p>
+      <p>Use this button to choose a new WebSale password.</p>
+      <p style="margin: 26px 0;"><a href="{escape(link)}" style="padding: 13px 22px; border-radius: 22px; background: #173f2d; color: #ffffff; font-weight: bold; text-decoration: none;">Choose a new password</a></p>
+      <p style="font-size: 13px; color: #4b6155;">The link works once and expires in {minutes} minutes. If you did not ask for this, ignore this email. Your password has not changed.</p>
+    </div>
+    """
+    try:
+        _send_email_with_html("Reset your WebSale password", text, html, user.email)
+    except (OSError, smtplib.SMTPException):
+        logger.exception("Could not send password reset email for user %s", user.pk)

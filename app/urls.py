@@ -2,7 +2,9 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from app.views import (
+    AdvertisementViewSet,
     CategoryViewSet,
+    HeroSlideViewSet,
     ProductViewSet,
     add_to_cart,
     admin_user_detail,
@@ -11,8 +13,8 @@ from app.views import (
     cancel_order,
     cart_item_detail,
     clear_cart,
+    confirm_password_reset,
     create_order,
-    forgot_password,
     get_delivery_by_order,
     get_payment_by_order,
     list_deliveries,
@@ -22,6 +24,7 @@ from app.views import (
     order_detail,
     process_payment,
     register_user,
+    request_password_reset,
     resend_order_status_email,
     track_delivery,
     update_order_status,
@@ -34,6 +37,8 @@ from app.views import (
 router = DefaultRouter()
 router.register(r"categories", CategoryViewSet, basename="category")
 router.register(r"products", ProductViewSet, basename="product")
+router.register(r"hero-slides", HeroSlideViewSet, basename="hero-slide")
+router.register(r"advertisements", AdvertisementViewSet, basename="advertisement")
 
 base_api_patterns = [
     # API Overview & Health Check
@@ -43,7 +48,8 @@ base_api_patterns = [
     path("auth/register/", register_user, name="auth_register"),
     path("auth/login/", login_user, name="auth_login"),
     path("auth/profile/", user_profile, name="auth_profile"),
-    path("auth/forgot-password/", forgot_password, name="auth_forgot_password"),
+    path("auth/password-reset/", request_password_reset, name="password_reset"),
+    path("auth/password-reset/confirm/", confirm_password_reset, name="password_reset_confirm"),
     path("auth/users/", admin_user_list, name="admin_user_list"),
     path("auth/users/<int:user_id>/", admin_user_detail, name="admin_user_detail"),
     # Categories & Products (REST ViewSets)

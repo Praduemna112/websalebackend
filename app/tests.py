@@ -2,8 +2,11 @@ from decimal import Decimal
 from urllib.parse import parse_qs, urlparse
 
 from django.core import mail
+from django.core.cache import cache
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -378,75 +381,6 @@ class WebSaleAPITestCase(TestCase):
         order = Order.objects.get(order_number=order_number)
         self.assertEqual(order.status, "DELIVERED")
 
-    def test_forgot_password(self):
-        user = User.objects.create_user(
-            username="forgot-user",
-            email="forgotuser@example.com",
-            password="InitialPassword123!",
-        )
-
-        # 1. Non-existent email -> 404
-        res = self.client.post(
-            "/api/auth/forgot-password/",
-            {
-                "email": "nonexistent@example.com",
-                "new_password": "NewSecretPassword123!",
-                "confirm_password": "NewSecretPassword123!",
-            },
-            format="json",
-        )
-        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
-
-        # 2. Mismatched passwords -> 400
-        res = self.client.post(
-            "/api/auth/forgot-password/",
-            {
-                "email": "forgotuser@example.com",
-                "new_password": "NewSecretPassword123!",
-                "confirm_password": "DifferentPassword123!",
-            },
-            format="json",
-        )
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # 3. Successful reset with confirm_password -> 200
-        res = self.client.post(
-            "/api/auth/forgot-password/",
-            {
-                "email": "forgotuser@example.com",
-                "new_password": "NewSecretPassword123!",
-                "confirm_password": "NewSecretPassword123!",
-            },
-            format="json",
-        )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
-        user.refresh_from_db()
-        self.assertTrue(user.check_password("NewSecretPassword123!"))
-
-        # 4. Successful login with new password
-        login_res = self.client.post(
-            "/api/auth/login/",
-            {"username": "forgot-user", "password": "NewSecretPassword123!"},
-            format="json",
-        )
-        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
-
-        # 5. Successful reset with currect_password alias -> 200
-        res = self.client.post(
-            "/api/auth/forgot-password/",
-            {
-                "email": "forgotuser@example.com",
-                "new_password": "AnotherSecret123!",
-                "currect_password": "AnotherSecret123!",
-            },
-            format="json",
-        )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
-        user.refresh_from_db()
-        self.assertTrue(user.check_password("AnotherSecret123!"))
-
-
-
     def test_staff_permissions_and_customer_order_isolation(self):
         response = self.client.get("/api/orders/")
         self.assertNotEqual(response.status_code, status.HTTP_200_OK)
@@ -793,3 +727,208 @@ class WebSaleAPITestCase(TestCase):
         # Product still exists as uncategorized (on_delete=SET_NULL)
         book_prod.refresh_from_db()
         self.assertIsNone(book_prod.category)
+
+
+class StorefrontContentTestCase(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.staff = User.objects.create_user("manager", password="x", is_staff=True)
+        self.customer = User.objects.create_user("buyer", password="x")
+        self.sale = Product.objects.create(name="Camera", price=80, original_price=100, stock=2)
+        self.plain = Product.objects.create(name="Cable", price=10, stock=5)
+
+    def as_user(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {create_jwt_token(user)}")
+
+    def test_hero_slide_crud_is_staff_only(self):
+        payload = {"title": "New", "image_url": "/hero/laptop.jpg"}
+        for user in (None, self.customer):
+            if user:
+                self.as_user(user)
+            self.assertEqual(self.client.post("/api/hero-slides/", payload).status_code, 403)
+
+        self.as_user(self.staff)
+        created = self.client.post("/api/hero-slides/", payload)
+        self.assertEqual(created.status_code, 201, created.data)
+        url = f"/api/hero-slides/{created.data['id']}/"
+        self.assertEqual(self.client.patch(url, {"button_link": "javascript:alert(1)"}).status_code, 400)
+        self.assertEqual(self.client.patch(url, {"image_url": "ftp://x"}).status_code, 400)
+        self.assertEqual(self.client.patch(url, {"is_active": False}).status_code, 200)
+        self.assertEqual(len(self.client.get("/api/hero-slides/").data), 1)
+        self.assertEqual(len(self.client.get("/api/hero-slides/?visible=true").data), 0)
+        self.client.credentials()
+        self.assertEqual(len(self.client.get("/api/hero-slides/").data), 0)
+        self.as_user(self.staff)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+
+    def test_advertisement_shows_only_buyable_products(self):
+        self.as_user(self.customer)
+        payload = {"title": "Deal", "product": self.sale.id}
+        self.assertEqual(self.client.post("/api/advertisements/", payload, format="json").status_code, 403)
+        self.as_user(self.staff)
+        self.assertEqual(self.client.post("/api/advertisements/", payload, format="json").status_code, 201)
+        self.client.credentials()
+        ads = self.client.get("/api/advertisements/").data
+        self.assertEqual(ads[0]["product_detail"]["discount_percentage"], 20)
+        Product.objects.filter(pk=self.sale.pk).update(stock=0)
+        self.assertEqual(self.client.get("/api/advertisements/").data, [])
+
+    def test_advertisement_placements_are_separate(self):
+        self.as_user(self.staff)
+        for title, extra in (("Side", {}), ("Pop", {"placement": "popup"})):
+            payload = {"title": title, "product": self.sale.id, **extra}
+            self.assertEqual(self.client.post("/api/advertisements/", payload, format="json").status_code, 201)
+        payload["placement"] = "footer"
+        self.assertEqual(self.client.post("/api/advertisements/", payload, format="json").status_code, 400)
+        for placement, title in (("sidebar", "Side"), ("popup", "Pop")):
+            ads = self.client.get(f"/api/advertisements/?placement={placement}").data
+            self.assertEqual([ad["title"] for ad in ads], [title])
+
+    def test_product_sale_filter_and_ordering(self):
+        def names(query):
+            return [item["name"] for item in self.client.get(f"/api/products/?{query}").data["results"]]
+        self.assertEqual(names("on_sale=true"), ["Camera"])
+        self.assertEqual(names("min_discount=20"), ["Camera"])
+        self.assertEqual(names("min_discount=21"), [])
+        self.assertEqual(len(names("min_discount=abc")), 2)
+        self.assertEqual(names("ordering=price_low"), ["Cable", "Camera"])
+        self.assertEqual(names("ordering=price_high"), ["Camera", "Cable"])
+        self.assertEqual(names("ordering=discount"), ["Camera", "Cable"])
+
+    def test_search_matches_words_in_any_order_and_category(self):
+        audio = Category.objects.create(name="Audio")
+        Product.objects.create(name="Wireless Studio Headphones", category=audio, price=50, stock=1)
+
+        def names(search):
+            response = self.client.get("/api/products/", {"search": search})
+            return [item["name"] for item in response.data["results"]]
+        self.assertEqual(names("headphones wireless"), ["Wireless Studio Headphones"])
+        self.assertEqual(names("audio"), ["Wireless Studio Headphones"])
+        self.assertEqual(names("wireless camera"), [])
+
+    def test_search_understands_a_price_limit(self):
+        for name, price in (("Office Laptop", 34000), ("Gaming Laptop", 72000)):
+            Product.objects.create(name=name, price=price, stock=1)
+
+        def names(search):
+            response = self.client.get("/api/products/", {"search": search, "ordering": "price_low"})
+            return [item["name"] for item in response.data["results"]]
+        for search in ("laptop under 50000", "laptop under 50k", "laptop below ₹50,000"):
+            self.assertEqual(names(search), ["Office Laptop"], search)
+        self.assertEqual(names("laptop under"), ["Office Laptop", "Gaming Laptop"])
+        self.assertEqual(names("under 50"), ["Cable"])
+
+    def test_suggestions_lead_to_results(self):
+        laptops = Category.objects.create(name="Computers")
+        for name, price in (("Office Laptop", 34000), ("Gaming Laptop", 72000), ("Laptop Stand Metal", 900)):
+            Product.objects.create(name=name, price=price, stock=1, category=laptops)
+
+        def suggest(search):
+            return self.client.get("/api/products/suggestions/", {"search": search}).data
+        texts = [item["text"] for item in suggest("lap")]
+        self.assertEqual(texts[0], "laptop")
+        self.assertIn("laptop under 34000", texts)
+        self.assertIn("laptop in Computers", texts)
+        self.assertIn("laptop stand metal", texts)
+        Product.objects.create(name="Eco Lamp", price=20, stock=1, description="a lap light")
+        for item in [entry for typed in ("lap", "", "e", "l", "gaming l", "o") for entry in suggest(typed)]:
+            found = self.client.get("/api/products/", {"search": item["search"], "category": item["category"] or ""})
+            self.assertGreater(found.data["count"], 0, item)
+        self.assertNotIn("laptop", [item["text"] for item in suggest("laptop")])
+        self.assertEqual(suggest("nothing here"), [])
+
+    def test_product_detail_has_brand_and_specifications(self):
+        self.as_user(self.staff)
+        url = f"/api/products/{self.sale.id}/"
+        saved = self.client.patch(url, {"brand": "Acme", "specifications": "Sensor: 24 MP"}, format="json")
+        self.assertEqual(saved.status_code, 200)
+        self.client.credentials()
+        detail = self.client.get(url).data
+        self.assertEqual((detail["brand"], detail["specifications"]), ("Acme", "Sensor: 24 MP"))
+        self.assertEqual(self.client.get("/api/products/?search=acme").data["count"], 1)
+        products = [item["product"] for item in self.client.get("/api/products/suggestions/?search=cam").data if "product" in item]
+        self.assertEqual(products, [self.sale.id])
+
+        Product.objects.filter(pk=self.sale.pk).update(is_active=False)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_product_photos(self):
+        url = f"/api/products/{self.sale.id}/"
+        photo = {"image_url": "https://example.com/back.jpg"}
+        self.as_user(self.customer)
+        self.assertEqual(self.client.post(f"{url}images/", photo).status_code, 403)
+
+        self.as_user(self.staff)
+        Product.objects.filter(pk=self.sale.pk).update(image_url="https://example.com/front.jpg")
+        self.assertEqual(self.client.post(f"{url}images/", {"image_url": "javascript:x"}).status_code, 400)
+        photo_id = self.client.post(f"{url}images/", photo).data["id"]
+        other_url = f"/api/products/{self.plain.id}/images/{photo_id}/"
+        self.assertEqual(self.client.delete(other_url).status_code, 404)
+
+        swapped = self.client.post(f"{url}images/{photo_id}/make-main/").data
+        self.assertEqual(swapped["image_url"], "https://example.com/back.jpg")
+        self.assertEqual(swapped["images"][0]["image_url"], "https://example.com/front.jpg")
+        for _ in range(7):
+            self.assertEqual(self.client.post(f"{url}images/", photo).status_code, 201)
+        self.assertEqual(self.client.post(f"{url}images/", photo).status_code, 400)
+        self.assertEqual(self.client.delete(f"{url}images/{photo_id}/").status_code, 204)
+
+        self.client.credentials()
+        self.assertEqual(len(self.client.get(url).data["images"]), 7)
+        self.assertNotIn("images", self.client.get("/api/products/").data["results"][0])
+        self.assertEqual(self.client.delete(f"{url}images/{photo_id}/").status_code, 403)
+
+    def test_price_range(self):
+        for price in (295, 47316, 74800, 130400):
+            Product.objects.create(name=f"P{price}", price=price, stock=1)
+        Product.objects.create(name="Hidden", price=999999, stock=1, is_active=False)
+        data = self.client.get("/api/products/price_range/").data
+        self.assertEqual((data["min"], data["max"]), (Decimal("10"), Decimal("130400")))
+        self.assertEqual(data["breaks"], [80, 300, 47000, 75000])
+        empty = self.client.get("/api/products/price_range/?search=nothing").data
+        self.assertEqual(empty, {"min": None, "max": None, "breaks": []})
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class PasswordResetSecurityTestCase(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.client = APIClient()
+        self.user = User.objects.create_user("owner", "owner@example.com", "OriginalPassword123!")
+
+    def request_link(self):
+        self.client.post("/api/auth/password-reset/", {"email": self.user.email}, format="json")
+        line = next(x for x in mail.outbox[-1].body.splitlines() if x.startswith("http"))
+        return {key: value[0] for key, value in parse_qs(urlparse(line).query).items()}
+
+    def confirm(self, **data):
+        return self.client.post("/api/auth/password-reset/confirm/", data, format="json")
+
+    def test_email_and_password_alone_cannot_change_a_password(self):
+        data = {"email": self.user.email, "new_password": "Attacker847!", "confirm_password": "Attacker847!"}
+        old = self.client.post("/api/auth/forgot-password/", data, format="json")
+        self.assertEqual(old.status_code, 404)
+        self.client.post("/api/auth/password-reset/", data, format="json")
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("OriginalPassword123!"))
+
+    def test_bad_links_and_weak_passwords_are_rejected(self):
+        link = self.request_link()
+        other = User.objects.create_user("other", "other@example.com", "OriginalPassword123!")
+        for uid in ("", "%%%", "_____w", "bm90LWEtbnVtYmVy"):
+            self.assertEqual(self.confirm(uid=uid, token=link["token"], new_password="Strong847!x").status_code, 400)
+        other_uid = urlsafe_base64_encode(force_bytes(other.pk))
+        self.assertEqual(self.confirm(uid=other_uid, token=link["token"], new_password="Strong847!x").status_code, 400)
+        self.assertEqual(self.confirm(**link, new_password="12345678").status_code, 400)
+        with override_settings(PASSWORD_RESET_TIMEOUT=-1):
+            self.assertEqual(self.confirm(**link, new_password="Strong847!x").status_code, 400)
+        self.assertEqual(self.confirm(**link, new_password="Strong847!x").status_code, 200)
+
+    def test_requests_for_one_inbox_are_limited(self):
+        codes = [
+            self.client.post("/api/auth/password-reset/", {"email": self.user.email}, format="json").status_code
+            for _ in range(6)
+        ]
+        self.assertEqual(codes, [200] * 5 + [429])
+        self.assertEqual(len(mail.outbox), 5)

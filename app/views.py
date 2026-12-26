@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import secrets
 from decimal import Decimal
 
@@ -7,49 +8,62 @@ from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, BasePermission, SAFE_METHODS
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
+from rest_framework.throttling import AnonRateThrottle, SimpleRateThrottle
 
 from app.email_notifications import (
     send_new_order_notifications,
     send_order_status_notification,
+    send_password_reset_email,
 )
 from app.models import (
+    Advertisement,
     Cart,
     CartItem,
     Category,
     CustomerProfile,
     Delivery,
+    HeroSlide,
     Order,
     OrderItem,
     Payment,
     Product,
+    ProductImage,
 )
+from app.search import build_suggestions, parse_search, price_breaks
 from app.serializers import (
     AddToCartSerializer,
+    AdvertisementSerializer,
     CartItemSerializer,
     CartSerializer,
     CategorySerializer,
     CreateOrderSerializer,
     DeliverySerializer,
+    HeroSlideSerializer,
     OrderSerializer,
     PaymentSerializer,
     ProcessPaymentSerializer,
+    ProductDetailSerializer,
+    ProductImageSerializer,
     ProductSerializer,
     UpdateCartItemSerializer,
     UpdateDeliveryStatusSerializer,
     UpdateOrderStatusSerializer,
     UserAdminSerializer,
     AdminPasswordResetSerializer,
-    ForgotPasswordSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetRequestSerializer,
     PasswordChangeSerializer,
     PasswordRecoverySerializer,
     UserLoginSerializer,
@@ -114,6 +128,29 @@ class IsJWTSuperuser(BasePermission):
 
 class PasswordRecoveryRateThrottle(AnonRateThrottle):
     rate = "5/hour"
+
+
+class PasswordResetRequestThrottle(AnonRateThrottle):
+    scope = "password_reset"
+    rate = "10/hour"
+
+
+class PasswordResetConfirmThrottle(AnonRateThrottle):
+    scope = "password_reset_confirm"
+    rate = "20/hour"
+
+
+class PasswordResetEmailThrottle(SimpleRateThrottle):
+    """Stops one inbox from being flooded, whichever address the requests come from."""
+    scope = "password_reset_email"
+    rate = "5/hour"
+
+    def get_cache_key(self, request, view):
+        email = str(request.data.get("email", "")).strip().lower()
+        if not email:
+            return None
+        digest = hashlib.sha256(email.encode()).hexdigest()
+        return self.cache_format % {"scope": self.scope, "ident": digest}
 
 
 class ReadOnlyOrJWTAdmin(BasePermission):
@@ -202,7 +239,8 @@ def api_root(request):
                 "register": "/api/auth/register/",
                 "login": "/api/auth/login/",
                 "profile": "/api/auth/profile/",
-                "forgot_password": "/api/auth/forgot-password/",
+                "password_reset": "/api/auth/password-reset/",
+                "password_reset_confirm": "/api/auth/password-reset/confirm/",
                 "change_password": "/api/auth/change-password/",
                 "recovery_code": "/api/auth/recovery-code/",
                 "recover_password": "/api/auth/recover-password/",
@@ -418,50 +456,61 @@ def recover_password(request):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-def forgot_password(request):
+@throttle_classes([PasswordResetRequestThrottle, PasswordResetEmailThrottle])
+def request_password_reset(request):
     """
-    Direct password reset by verifying email, new password, and confirmation password.
+    Email a reset link to the account owner.
+    The answer never reveals whether the email belongs to an account.
     """
-    serializer = ForgotPasswordSerializer(data=request.data)
+    serializer = PasswordResetRequestSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    email = serializer.validated_data["email"].strip()
-    new_password = serializer.validated_data["new_password"]
-
-    users = User.objects.filter(email__iexact=email, is_active=True)
-    if not users.exists():
-        if User.objects.filter(email__iexact=email).exists():
-            return Response(
-                {"detail": "This user account is disabled."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-        return Response(
-            {"detail": "No account found with this email address."},
-            status=status.HTTP_404_NOT_FOUND,
+    users = User.objects.filter(email__iexact=serializer.validated_data["email"], is_active=True)
+    for user in users:
+        send_password_reset_email(
+            user,
+            uid=urlsafe_base64_encode(force_bytes(user.pk)),
+            token=default_token_generator.make_token(user),
         )
 
-    user = users.first()
+    return Response({
+        "detail": "If an account uses this email, we have sent a link to reset the password."
+    })
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([PasswordResetConfirmThrottle])
+def confirm_password_reset(request):
+    """Set a new password using the uid and token from the emailed link."""
+    serializer = PasswordResetConfirmSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    data = serializer.validated_data
+
     try:
-        validate_password(new_password, user)
-    except ValidationError as exc:
-        return Response(
-            {"detail": " ".join(exc.messages), "errors": exc.messages},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        user_id = int(urlsafe_base64_decode(data["uid"]).decode())
+    except ValueError:
+        user_id = None
 
     with transaction.atomic():
-        for u in users:
-            u.set_password(new_password)
-            u.save(update_fields=["password"])
+        # The lock keeps one link from being used twice at the same moment.
+        user = User.objects.select_for_update().filter(pk=user_id, is_active=True).first()
+        if not user or not default_token_generator.check_token(user, data["token"]):
+            return Response(
+                {"detail": "This reset link is invalid or has expired. Please request a new one."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            validate_password(data["new_password"], user)
+        except ValidationError as exc:
+            return Response({"detail": " ".join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
-    return Response(
-        {
-            "message": "Password reset successfully. You can now sign in with your new password.",
-            "detail": "Password reset successfully.",
-        },
-        status=status.HTTP_200_OK,
-    )
+        user.set_password(data["new_password"])
+        user.save(update_fields=["password"])
+
+    return Response({"detail": "Your password has been changed. You can now sign in."})
 
 
 @api_view(["GET", "PUT"])
@@ -581,6 +630,12 @@ def category_has_is_active_column() -> bool:
         return True
 
 
+def wants_customer_view(request, user) -> bool:
+    """Staff see hidden records too, unless they ask for the storefront view."""
+    is_staff = bool(user and user.is_staff)
+    return not is_staff or request.query_params.get("visible", "").lower() in ("true", "1")
+
+
 class CategoryViewSet(viewsets.ModelViewSet):
     """
     API for managing Product Categories.
@@ -610,12 +665,23 @@ class ProductViewSet(viewsets.ModelViewSet):
     """
     API for Products. Supports filtering, search, and stock checking.
     Query params:
-      - search: filter by name or description
+      - search: every word must appear in the name, brand, description or category;
+        "under 50000" or "under 50k" limits the price
       - category: filter by category ID
       - category_slug: filter by category slug
       - min_price / max_price: filter by price range
       - in_stock: true/false
+      - on_sale: true (only products priced below their original price)
+      - min_discount: whole percent, e.g. 25 for 25% off or more
+      - ordering: newest, price_low, price_high or discount
+      - visible: true (staff get only what customers see)
     """
+    ORDERINGS = {
+        "newest": ["-created_at", "-id"],
+        "price_low": ["price", "id"],
+        "price_high": ["-price", "id"],
+        "discount": [(F("price") / F("original_price")).asc(nulls_last=True), "id"],
+    }
     queryset = Product.objects.all().select_related("category")
     serializer_class = ProductSerializer
     permission_classes = [ReadOnlyOrJWTAdmin]
@@ -624,7 +690,7 @@ class ProductViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         user = get_authenticated_user(self.request)
-        if not (user and user.is_staff):
+        if wants_customer_view(self.request, user):
             qs = qs.filter(is_active=True)
             if category_has_is_active_column():
                 qs = qs.filter(
@@ -632,9 +698,16 @@ class ProductViewSet(viewsets.ModelViewSet):
                 )
         params = self.request.query_params
 
-        search = params.get("search")
-        if search:
-            qs = qs.filter(Q(name__icontains=search) | Q(description__icontains=search))
+        words, highest_price = parse_search(params.get("search", ""))
+        if highest_price is not None:
+            qs = qs.filter(price__lte=highest_price)
+        for word in words:
+            qs = qs.filter(
+                Q(name__icontains=word)
+                | Q(description__icontains=word)
+                | Q(brand__icontains=word)
+                | Q(category__name__icontains=word)
+            )
 
         category_id = params.get("category")
         if category_id:
@@ -665,7 +738,69 @@ class ProductViewSet(viewsets.ModelViewSet):
             elif in_stock.lower() in ("false", "0"):
                 qs = qs.filter(stock=0)
 
-        return qs
+        if params.get("on_sale", "").lower() in ("true", "1"):
+            qs = qs.filter(original_price__gt=F("price"))
+
+        min_discount = params.get("min_discount", "")
+        if min_discount.isdecimal() and int(min_discount) <= 100:
+            # Half a point lower, to agree with the rounded percentage shown to customers.
+            highest_ratio = 1 - (Decimal(min_discount) - Decimal("0.5")) / 100
+            qs = qs.filter(original_price__gt=F("price"), price__lte=F("original_price") * highest_ratio)
+
+        ordering = self.ORDERINGS.get(params.get("ordering"))
+        return qs.order_by(*ordering) if ordering else qs
+
+    def get_serializer_class(self):
+        return ProductDetailSerializer if self.action == "retrieve" else ProductSerializer
+
+    @action(detail=True, methods=["POST"], url_path="images")
+    def add_image(self, request, id=None):
+        """Add one extra photo. One per request, because uploads are large."""
+        product = self.get_object()
+        serializer = ProductImageSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if product.images.count() >= ProductImage.MAX_PER_PRODUCT:
+            return Response(
+                {"detail": f"A product can have at most {ProductImage.MAX_PER_PRODUCT} extra photos."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer.save(product=product)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["DELETE"], url_path=r"images/(?P<image_id>\d+)")
+    def delete_image(self, request, id=None, image_id=None):
+        get_object_or_404(self.get_object().images, pk=image_id).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=["POST"], url_path=r"images/(?P<image_id>\d+)/make-main")
+    def make_main_image(self, request, id=None, image_id=None):
+        """Swap an extra photo with the product's main photo."""
+        product = self.get_object()
+        with transaction.atomic():
+            product = Product.objects.select_for_update().get(pk=product.pk)
+            image = get_object_or_404(product.images, pk=image_id)
+            old_main, product.image_url = product.image_url, image.image_url
+            product.save(update_fields=["image_url", "updated_at"])
+            if old_main:
+                image.image_url = old_main
+                image.save(update_fields=["image_url"])
+            else:
+                image.delete()
+        return Response(ProductDetailSerializer(product).data)
+
+    @action(detail=False, methods=["GET"])
+    def price_range(self, request):
+        """Lowest and highest price, and break points for the shop's price filter."""
+        prices = list(self.get_queryset().order_by("price").values_list("price", flat=True))
+        if not prices:
+            return Response({"min": None, "max": None, "breaks": []})
+        return Response({"min": prices[0], "max": prices[-1], "breaks": price_breaks(prices)})
+
+    @action(detail=False, methods=["GET"])
+    def suggestions(self, request):
+        """Searches to offer while the customer types. Takes the same filters as the list."""
+        products = self.get_queryset().values_list("name", "price", "category_id", "category__name", "id")[:300]
+        return Response(build_suggestions(request.query_params.get("search", ""), list(products)))
 
     @action(detail=False, methods=["GET"])
     def featured(self, request):
@@ -673,6 +808,40 @@ class ProductViewSet(viewsets.ModelViewSet):
         featured_products = self.get_queryset()[:8]
         serializer = self.get_serializer(featured_products, many=True)
         return Response(serializer.data)
+
+
+class HeroSlideViewSet(viewsets.ModelViewSet):
+    """Homepage slides. Public read, staff write."""
+    queryset = HeroSlide.objects.all()
+    serializer_class = HeroSlideSerializer
+    permission_classes = [ReadOnlyOrJWTAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if wants_customer_view(self.request, get_authenticated_user(self.request)):
+            qs = qs.filter(is_active=True)
+        return qs
+
+
+class AdvertisementViewSet(viewsets.ModelViewSet):
+    """Sidebar and popup advertisements. Customers only see ads for products they can buy."""
+    queryset = Advertisement.objects.select_related("product__category")
+    serializer_class = AdvertisementSerializer
+    permission_classes = [ReadOnlyOrJWTAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if wants_customer_view(self.request, get_authenticated_user(self.request)):
+            qs = qs.filter(
+                Q(product__category__isnull=True) | Q(product__category__is_active=True),
+                is_active=True,
+                product__is_active=True,
+                product__stock__gt=0,
+            )
+        placement = self.request.query_params.get("placement")
+        return qs.filter(placement=placement) if placement else qs
 
 
 # ---------------------------------------------------------------------------

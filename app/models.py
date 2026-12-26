@@ -55,7 +55,11 @@ class Product(models.Model):
     )
     name = models.CharField(max_length=200)
     slug = models.SlugField(max_length=240, unique=True, blank=True)
+    brand = models.CharField(max_length=100, blank=True, default="")
     description = models.TextField(blank=True, null=True)
+    specifications = models.TextField(
+        blank=True, default="", help_text="One per line, for example RAM: 16 GB",
+    )
     price = models.DecimalField(max_digits=10, decimal_places=2)
     original_price = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True,
@@ -93,6 +97,22 @@ class Product(models.Model):
 
     def __str__(self):
         return f"{self.name} (${self.price})"
+
+
+class ProductImage(models.Model):
+    """An extra product photo. The main photo is Product.image_url."""
+    MAX_PER_PRODUCT = 8
+
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="images")
+    image_url = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "product_images"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"Photo {self.pk} of {self.product}"
 
 
 # ---------------------------------------------------------------------------
@@ -369,3 +389,52 @@ class Delivery(models.Model):
 
     def __str__(self):
         return f"Delivery {self.tracking_number} ({self.status})"
+
+
+# ---------------------------------------------------------------------------
+# 8. STOREFRONT CONTENT (managed from the admin panel)
+# ---------------------------------------------------------------------------
+class HeroSlide(models.Model):
+    """One slide of the homepage hero slider."""
+    eyebrow = models.CharField(max_length=80, blank=True)
+    title = models.CharField(max_length=120, help_text="A line break splits the heading")
+    text = models.CharField(max_length=255, blank=True)
+    button_label = models.CharField(max_length=40, blank=True)
+    button_link = models.CharField(max_length=500, blank=True, default="#collection")
+    image_url = models.TextField()
+    sort_order = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "hero_slides"
+        ordering = ["sort_order", "id"]
+
+    def __str__(self):
+        return self.title
+
+
+class Advertisement(models.Model):
+    """Advertisement that sells one product. Price and discount come from the product."""
+    class Placement(models.TextChoices):
+        SIDEBAR = "sidebar", "Main page, right side"
+        POPUP = "popup", "Popup"
+
+    placement = models.CharField(max_length=10, choices=Placement.choices, default=Placement.SIDEBAR)
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="advertisements")
+    label = models.CharField(max_length=60, blank=True)
+    title = models.CharField(max_length=120)
+    text = models.CharField(max_length=255, blank=True)
+    image_url = models.TextField(blank=True, help_text="Uses the product image when empty")
+    sort_order = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "advertisements"
+        ordering = ["sort_order", "id"]
+
+    def __str__(self):
+        return self.title

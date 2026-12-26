@@ -9,16 +9,61 @@ from django.utils.text import slugify
 from rest_framework import serializers
 
 from app.models import (
+    Advertisement,
     Cart,
     CartItem,
     Category,
     CustomerProfile,
     Delivery,
+    HeroSlide,
     Order,
     OrderItem,
     Payment,
     Product,
+    ProductImage,
 )
+
+
+def validate_image(value):
+    if value is None or value == "":
+        return value
+
+    if value.startswith("data:"):
+        try:
+            header, encoded_image = value.split(",", 1)
+        except ValueError as exc:
+            raise serializers.ValidationError("Provide a valid Base64 image.") from exc
+
+        if header not in {
+            "data:image/jpeg;base64",
+            "data:image/png;base64",
+            "data:image/webp;base64",
+            "data:image/gif;base64",
+        }:
+            raise serializers.ValidationError(
+                "Use a JPEG, PNG, WebP, or GIF image encoded as Base64."
+            )
+
+        if len(encoded_image) > 4 * ((5 * 1024 * 1024 + 2) // 3):
+            raise serializers.ValidationError("Images must be 5 MB or smaller.")
+        try:
+            image_data = base64.b64decode(encoded_image, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise serializers.ValidationError("Provide a valid Base64 image.") from exc
+
+        if not image_data:
+            raise serializers.ValidationError("The uploaded image is empty.")
+        if len(image_data) > 5 * 1024 * 1024:
+            raise serializers.ValidationError("Images must be 5 MB or smaller.")
+        return value
+
+    try:
+        URLValidator(schemes=["http", "https"])(value)
+    except ValidationError as exc:
+        raise serializers.ValidationError(
+            "Enter a valid HTTP(S) image URL or upload an image."
+        ) from exc
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -71,45 +116,7 @@ class ProductSerializer(serializers.ModelSerializer):
         return True
 
     def validate_image_url(self, value):
-        if value is None or value == "":
-            return value
-
-        if value.startswith("data:"):
-            try:
-                header, encoded_image = value.split(",", 1)
-            except ValueError as exc:
-                raise serializers.ValidationError("Provide a valid Base64 image.") from exc
-
-            if header not in {
-                "data:image/jpeg;base64",
-                "data:image/png;base64",
-                "data:image/webp;base64",
-                "data:image/gif;base64",
-            }:
-                raise serializers.ValidationError(
-                    "Use a JPEG, PNG, WebP, or GIF image encoded as Base64."
-                )
-
-            if len(encoded_image) > 4 * ((5 * 1024 * 1024 + 2) // 3):
-                raise serializers.ValidationError("Product images must be 5 MB or smaller.")
-            try:
-                image_data = base64.b64decode(encoded_image, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise serializers.ValidationError("Provide a valid Base64 image.") from exc
-
-            if not image_data:
-                raise serializers.ValidationError("The uploaded image is empty.")
-            if len(image_data) > 5 * 1024 * 1024:
-                raise serializers.ValidationError("Product images must be 5 MB or smaller.")
-            return value
-
-        try:
-            URLValidator(schemes=["http", "https"])(value)
-        except ValidationError as exc:
-            raise serializers.ValidationError(
-                "Enter a valid HTTP(S) image URL or upload an image."
-            ) from exc
-        return value
+        return validate_image(value)
 
     class Meta:
         model = Product
@@ -120,7 +127,9 @@ class ProductSerializer(serializers.ModelSerializer):
             "category_is_active",
             "name",
             "slug",
+            "brand",
             "description",
+            "specifications",
             "price",
             "original_price",
             "discount_percentage",
@@ -131,6 +140,65 @@ class ProductSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+
+class ProductImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProductImage
+        fields = ["id", "image_url"]
+
+    def validate_image_url(self, value):
+        return validate_image(value)
+
+
+class ProductDetailSerializer(ProductSerializer):
+    """Adds the extra photos, which are too heavy to send with every product list."""
+    images = ProductImageSerializer(many=True, read_only=True)
+
+    class Meta(ProductSerializer.Meta):
+        fields = ProductSerializer.Meta.fields + ["images"]
+
+
+# ---------------------------------------------------------------------------
+# STOREFRONT CONTENT SERIALIZERS
+# ---------------------------------------------------------------------------
+def validate_banner_image(value):
+    """Banners may also use an image shipped with the frontend, e.g. /hero/laptop.jpg."""
+    if value.startswith("/") and not value.startswith("//"):
+        return value
+    return validate_image(value)
+
+
+class HeroSlideSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = HeroSlide
+        fields = [
+            "id", "eyebrow", "title", "text", "button_label", "button_link",
+            "image_url", "sort_order", "is_active",
+        ]
+
+    def validate_image_url(self, value):
+        return validate_banner_image(value)
+
+    def validate_button_link(self, value):
+        # Rejects javascript: and other unsafe links.
+        if value and not value.startswith(("/", "#", "http://", "https://")):
+            raise serializers.ValidationError("Button link must start with /, # or https://.")
+        return value
+
+
+class AdvertisementSerializer(serializers.ModelSerializer):
+    product_detail = ProductSerializer(source="product", read_only=True)
+
+    class Meta:
+        model = Advertisement
+        fields = [
+            "id", "placement", "product", "product_detail", "label", "title", "text",
+            "image_url", "sort_order", "is_active",
+        ]
+
+    def validate_image_url(self, value):
+        return validate_banner_image(value)
 
 
 # ---------------------------------------------------------------------------
@@ -271,24 +339,14 @@ class PasswordRecoverySerializer(serializers.Serializer):
         return attrs
 
 
-class ForgotPasswordSerializer(serializers.Serializer):
+class PasswordResetRequestSerializer(serializers.Serializer):
     email = serializers.EmailField()
-    new_password = serializers.CharField(write_only=True, min_length=6)
-    confirm_password = serializers.CharField(write_only=True, min_length=6, required=False)
-    currect_password = serializers.CharField(write_only=True, min_length=6, required=False)
 
-    def validate(self, attrs):
-        confirm = attrs.get("confirm_password") or attrs.get("currect_password")
-        if not confirm:
-            raise serializers.ValidationError(
-                {"confirm_password": "Confirm password is required."}
-            )
-        if attrs["new_password"] != confirm:
-            raise serializers.ValidationError(
-                {"confirm_password": "The new passwords do not match."}
-            )
-        attrs["confirm_password"] = confirm
-        return attrs
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    uid = serializers.CharField(max_length=64)
+    token = serializers.CharField(max_length=128)
+    new_password = serializers.CharField(write_only=True, max_length=128, trim_whitespace=False)
 
 
 # ---------------------------------------------------------------------------

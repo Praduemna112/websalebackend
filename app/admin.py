@@ -1,15 +1,18 @@
 from django.contrib import admin
 
 from app.models import (
+    Advertisement,
     Cart,
     CartItem,
     Category,
     CustomerProfile,
     Delivery,
+    HeroSlide,
     Order,
     OrderItem,
     Payment,
     Product,
+    ProductImage,
 )
 
 
@@ -22,8 +25,14 @@ class CategoryAdmin(admin.ModelAdmin):
     prepopulated_fields = {"slug": ("name",)}
 
 
+class ProductImageInline(admin.TabularInline):
+    model = ProductImage
+    extra = 0
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
+    inlines = [ProductImageInline]
     list_display = (
         "id",
         "name",
@@ -105,3 +114,16 @@ class DeliveryAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "courier_partner", "created_at")
     search_fields = ("tracking_number", "order__order_number", "current_location")
+
+
+@admin.register(HeroSlide)
+class HeroSlideAdmin(admin.ModelAdmin):
+    list_display = ("id", "title", "sort_order", "is_active")
+    list_editable = ("sort_order", "is_active")
+
+
+@admin.register(Advertisement)
+class AdvertisementAdmin(admin.ModelAdmin):
+    list_display = ("id", "title", "placement", "product", "sort_order", "is_active")
+    list_filter = ("placement",)
+    list_editable = ("sort_order", "is_active")
