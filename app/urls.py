@@ -1,4 +1,7 @@
+from django.conf import settings
 from django.urls import include, path
+from django.views.decorators.cache import cache_control
+from django.views.static import serve
 from rest_framework.routers import DefaultRouter
 
 from app.views import (
@@ -40,7 +43,11 @@ router.register(r"products", ProductViewSet, basename="product")
 router.register(r"hero-slides", HeroSlideViewSet, basename="hero-slide")
 router.register(r"advertisements", AdvertisementViewSet, basename="advertisement")
 
+# Served under /api so the live server passes these requests to Django.
+media_file = cache_control(public=True, max_age=31536000, immutable=True)(serve)
+
 base_api_patterns = [
+    path("media/<path:path>", media_file, {"document_root": settings.MEDIA_ROOT}, name="media"),
     # API Overview & Health Check
     path("", api_root, name="api_root"),
     path("health/", api_root, name="health_check"),

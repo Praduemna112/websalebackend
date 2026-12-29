@@ -1,6 +1,8 @@
 import base64
 import binascii
+import re
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
@@ -8,6 +10,7 @@ from django.core.validators import URLValidator
 from django.utils.text import slugify
 from rest_framework import serializers
 
+from app.images import save_data_image
 from app.models import (
     Advertisement,
     Cart,
@@ -26,6 +29,10 @@ from app.models import (
 
 def validate_image(value):
     if value is None or value == "":
+        return value
+
+    # A photo already saved as a file, sent back unchanged by the edit form.
+    if re.fullmatch(re.escape(settings.MEDIA_URL) + r"uploads/\w+\.(jpg|png|webp|gif)", value):
         return value
 
     if value.startswith("data:"):
@@ -55,7 +62,7 @@ def validate_image(value):
             raise serializers.ValidationError("The uploaded image is empty.")
         if len(image_data) > 5 * 1024 * 1024:
             raise serializers.ValidationError("Images must be 5 MB or smaller.")
-        return value
+        return save_data_image(value)
 
     try:
         URLValidator(schemes=["http", "https"])(value)

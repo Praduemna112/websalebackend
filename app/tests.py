@@ -79,10 +79,11 @@ class WebSaleAPITestCase(TestCase):
         response = self.client.post("/api/products/", product_data, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(response.data["image_url"], product_data["image_url"])
+        self.assertRegex(response.data["image_url"], r"^/api/media/uploads/\w+\.png$")
+        self.assertEqual(self.client.get(response.data["image_url"]).status_code, 200)
         self.assertEqual(
             Product.objects.get(id=response.data["id"]).image_url,
-            product_data["image_url"],
+            response.data["image_url"],
         )
 
         response = self.client.patch(
